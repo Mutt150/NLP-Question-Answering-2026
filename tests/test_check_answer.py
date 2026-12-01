@@ -12,7 +12,6 @@ class TestCheckAnswer(unittest.TestCase):
     def test_number_distinguishes_date(self) -> None:
         self.assertTrue(check_answer_type("9 sekolah", "NUMBER"))
         self.assertTrue(check_answer_type("empat anak", "NUMBER"))
-        # Tanggal kalender tanpa satuan kuantitas tidak boleh lolos sebagai NUMBER
         self.assertFalse(check_answer_type("16 Januari 1904", "NUMBER"))
 
     def test_person_rejects_org_and_place(self) -> None:

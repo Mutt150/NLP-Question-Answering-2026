@@ -104,6 +104,43 @@ class TestExtractAnswer(unittest.TestCase):
         )
         self.assertEqual(res["answer"], "Perjanjian Bungaya")
 
+    def test_sakola_istri_does_not_trigger_spouse_cue(self) -> None:
+        passage = [
+            {
+                "passage_id": "DOC009_P03",
+                "title": "Dewi Sartika",
+                "text": (
+                    "Pada 16 Januari 1904, ia mendirikan Sakola Istri di Pendopo Kabupaten Bandung, "
+                    "berkat dukungan dari kakeknya yang pada saat itu menjabat sebagai Bupati Bandung, "
+                    "Raden Adipati Aria Martanagara, dan Den Hamer, Inspektur Kantor Pengajaran."
+                ),
+                "score": 0.9,
+                "source": "test",
+            }
+        ]
+        q_info = {
+            "answer_type": "DATE",
+            "keywords": [
+                "dewi",
+                "sartika",
+                "mendirikan",
+                "sakola",
+                "istri",
+                "pendopo",
+                "kabupaten",
+                "bandung",
+            ],
+            "relation_cues": ["diri", "istri"],
+        }
+        res = extract_answer(
+            "Kapan Dewi Sartika mendirikan Sakola Istri di Pendopo Kabupaten Bandung?",
+            q_info,
+            passage,
+        )
+        self.assertEqual(res["status"], "answered")
+        self.assertEqual(res["answer"], "16 Januari 1904")
+        self.assertEqual(res["passage_id"], "DOC009_P03")
+
 
 if __name__ == "__main__":
     unittest.main()
