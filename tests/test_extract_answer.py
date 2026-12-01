@@ -141,6 +141,43 @@ class TestExtractAnswer(unittest.TestCase):
         self.assertEqual(res["answer"], "16 Januari 1904")
         self.assertEqual(res["passage_id"], "DOC009_P03")
 
+    def test_capitalized_istri_in_question_matches_spouse(self) -> None:
+        passages = [
+            {
+                "passage_id": "DOC001_P01",
+                "title": "Ki Hadjar Dewantara",
+                "text": (
+                    "Raden Mas Soewardi Soerjaningrat (2 Mei 1889 – 26 April 1959), "
+                    "atau lebih dikenal sebagai Ki Hadjar Dewantara adalah pelopor pendidikan."
+                ),
+                "score": 0.9,
+                "source": "test",
+            },
+            {
+                "passage_id": "DOC001_P04",
+                "title": "Ki Hadjar Dewantara",
+                "text": (
+                    "Soewardi diingatkan oleh istrinya, Raden Ajeng Soetartinah, "
+                    "bahwa perjuangan juga dapat melalui pendidikan."
+                ),
+                "score": 0.7,
+                "source": "test",
+            },
+        ]
+        for question in (
+            "Siapa istri Ki Hadjar Dewantara?",
+            "Siapa Istri Ki Hadjar Dewantara?",
+        ):
+            q_info = {
+                "answer_type": "PERSON",
+                "keywords": ["istri", "ki", "hadjar", "dewantara"],
+                "relation_cues": ["istri"],
+            }
+            res = extract_answer(question, q_info, passages)
+            self.assertEqual(res["status"], "answered")
+            self.assertEqual(res["answer"], "Raden Ajeng Soetartinah")
+            self.assertEqual(res["passage_id"], "DOC001_P04")
+
 
 if __name__ == "__main__":
     unittest.main()

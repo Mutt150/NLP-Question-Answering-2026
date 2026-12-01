@@ -560,17 +560,28 @@ def _light_stem(word: str) -> str:
     return w
 
 
+def _question_has_valid_istri_cue(question: str) -> bool:
+    """Pastikan kata 'istri' di pertanyaan bukan bagian dari nama lembaga/buku seperti 'Sakola Istri'."""
+    pat = EXPANDED_CUE_PATTERNS["istri"]
+    for m in pat.finditer(question):
+        prefix = question[max(0, m.start() - 35) : m.start()]
+        if NON_SPOUSE_ISTRI_CTX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def _enrich_relation_cues(question: str, relation_cues: list[str]) -> list[str]:
     """Tambahkan petunjuk relasi implisit dari redaksi pertanyaan tanpa mengubah input asli."""
     cues = list(relation_cues)
     if "istri" in cues and re.search(r"\bistri\b", question, re.IGNORECASE):
-        if not _find_valid_cue_matches(question, "istri"):
+        if not _question_has_valid_istri_cue(question):
             cues = [c for c in cues if c != "istri"]
 
     seen = set(cues)
     for cue_name, pat in QUESTION_EXTRA_CUE_PATTERNS.items():
         if cue_name not in seen and pat.search(question):
-            if cue_name == "istri" and not _find_valid_cue_matches(question, "istri"):
+            if cue_name == "istri" and not _question_has_valid_istri_cue(question):
                 continue
             cues.append(cue_name)
             seen.add(cue_name)
