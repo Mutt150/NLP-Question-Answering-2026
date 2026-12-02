@@ -7,6 +7,7 @@ hitung akurasi dari berkas yang sudah diperiksa.
 Pemakaian:
     python -m src.evaluate --test data/qa_test.csv --out results/evaluation_results.csv
     python -m src.evaluate --dev                       # uji coba pada soal DEV
+    python -m src.evaluate --dev --jeda 10 --ulang 3   # bila LLM membalas HTTP 429 (batas pemakaian)
     python -m src.evaluate --summarize results/evaluation_results.csv
     python -m src.evaluate --retrieval data/qa_dev.csv data/qa_dev_tambahan.csv --retriever both
 """
@@ -16,6 +17,7 @@ import csv
 import re
 import sys
 import textwrap
+import time
 import unicodedata
 from pathlib import Path
 
@@ -32,8 +34,7 @@ RESULT_FIELDS = (
     "rag_answer", "rag_passage_id", "rag_correct", "error_reason",
 )
 NOT_FOUND_TRUTH = "tidak ditemukan"
-# Galat yang dicatat per soal agar satu kegagalan tidak menghentikan 20 soal lainnya.
-RUN_ERRORS = (UnavailableError, ImportError, OSError, ValueError, KeyError)
+
 
 
 def _normalize(text: str) -> str:
@@ -55,19 +56,31 @@ def auto_grade(ground_truth: str, answer: str | None) -> bool:
     return f" {truth} " in f" {_normalize(answer)} "
 
 
-def _run_system(run, question: str) -> tuple[str | None, str | None, bool | None, str | None]:
-    """Jalankan satu sistem. Kembalikan (jawaban, id passage, usulan benar/salah, catatan)."""
-    try:
-        result = run(question)
-    except RUN_ERRORS as error:
-        return None, None, None, f"{type(error).__name__}: {error}"
+def _run_system(run, question: str, retries: int = 0, retry_wait: float = 30.0,
+                ) -> tuple[str | None, str | None, bool | None, str | None]:
+    """Jalankan satu sistem. Kembalikan (jawaban, id passage, usulan benar/salah, catatan).
+    Galat batas pemakaian layanan (HTTP 429) diulang sampai `retries` kali dengan jeda `retry_wait` detik."""
+    attempt = 0
+    while True:
+        try:
+            result = run(question)
+            break
+        except Exception as error:  # Satu soal yang gagal (apa pun penyebabnya) tidak boleh menghentikan soal lain.
+            if "429" in str(error) and attempt < retries:
+                attempt += 1
+                time.sleep(retry_wait)
+                continue
+            return None, None, None, f"{type(error).__name__}: {error}"
     status = result["status"]
     note = None if status == "answered" else status
     return result["answer"], result["passage_id"], None, note
 
 
-def evaluate_all(qa_test: Path, fields: tuple[str, ...] = TEST_FIELDS) -> list[EvaluationRow]:
-    """Baca CSV uji. Kirim hanya question ke run_classic/run_rag sebelum penilaian."""
+def evaluate_all(qa_test: Path, fields: tuple[str, ...] = TEST_FIELDS, pause: float = 0.0,
+                 retries: int = 0, retry_wait: float = 30.0, progress=None) -> list[EvaluationRow]:
+    """Baca CSV uji. Kirim hanya question ke run_classic/run_rag sebelum penilaian.
+    `pause` = jeda (detik) antarsoal agar tidak melewati batas pemakaian layanan LLM;
+    `retries` = jumlah percobaan ulang saat layanan membalas HTTP 429."""
     # BERGANTUNG (belum teruji dengan modul asli): run_classic memakai Orang 2 (analyze_question,
     # retrieve_tfidf) dan Orang 3 (extract_answer); run_rag memakai Orang 2 (analyze_question) dan
     # Orang 5 (rag_answer). Kode di sini tidak perlu diganti saat modul mereka masuk.
@@ -78,11 +91,15 @@ def evaluate_all(qa_test: Path, fields: tuple[str, ...] = TEST_FIELDS) -> list[E
         raise ValueError("question_id berulang di berkas uji.")
 
     rows: list[EvaluationRow] = []
-    for item in questions:
+    for index, item in enumerate(questions, start=1):
+        if progress:
+            progress(index, len(questions), item["question_id"])
+        if pause and index > 1:
+            time.sleep(pause)
         notes = []
         outputs = {}
         for name, run in (("classic", run_classic), ("rag", run_rag)):
-            answer, passage_id, _, note = _run_system(run, item["question"])
+            answer, passage_id, _, note = _run_system(run, item["question"], retries, retry_wait)
             failed = note is not None and note not in ("needs_review", "not_found")
             # Jawaban acuan baru dipakai di sini, sesudah prediksi selesai.
             correct = None if failed else auto_grade(item["ground_truth"], answer)
@@ -249,6 +266,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dev", action="store_true",
                         help="Uji coba pada data/qa_dev.csv, bukan soal final. Hasil ke results/evaluation_dev.csv.")
     parser.add_argument("--force", action="store_true", help="Timpa berkas hasil yang sudah ada.")
+    parser.add_argument("--jeda", type=float, default=0.0,
+                        help="Jeda (detik) antarsoal supaya tidak melewati batas pemakaian LLM, misalnya 10.")
+    parser.add_argument("--ulang", type=int, default=0,
+                        help="Berapa kali mengulang bila layanan LLM membalas HTTP 429 (menunggu 30 detik tiap ulangan).")
     parser.add_argument("--summarize", type=Path, help="Hitung akurasi dari CSV hasil yang sudah diperiksa.")
     parser.add_argument("--retrieval", type=Path, nargs="+",
                         help="Hitung Hit@3 dari satu atau beberapa CSV soal (qa_dev.csv, qa_dev_tambahan.csv, qa_test.csv).")
@@ -284,7 +305,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{out} sudah ada dan mungkin berisi penilaian manual. Pakai --force untuk menimpa.",
                       file=sys.stderr)
                 return 2
-            rows = evaluate_all(test, DEV_FIELDS if args.dev else TEST_FIELDS)
+            rows = evaluate_all(
+                test, DEV_FIELDS if args.dev else TEST_FIELDS, pause=args.jeda, retries=args.ulang,
+                progress=lambda i, n, qid: print(f"[{i}/{n}] {qid}", file=sys.stderr, flush=True))
             write_results(rows, out)
             print(f"{len(rows)} soal dievaluasi. Hasil: {out}")
             print("Kolom *_correct baru usulan otomatis. Periksa maknanya, perbaiki di CSV, lalu jalankan --summarize.")

@@ -89,6 +89,18 @@ class EvaluateAllTests(unittest.TestCase):
         self.assertIn("UnavailableError", rows[0]["error_reason"])
         self.assertIs(rows[2]["rag_correct"], True)
 
+    def test_galat_tak_terduga_dicatat_dan_evaluasi_tetap_selesai(self):
+        def broken(question):
+            raise IndexError("galat tak terduga")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("src.main.run_classic", broken), patch("src.main.run_rag", lambda q: result("Aceh")):
+            rows = evaluate_all(write_test_csv(folder))
+        self.assertEqual(len(rows), 3)
+        self.assertIsNone(rows[0]["classic_correct"])
+        self.assertIn("IndexError", rows[0]["error_reason"])
+        self.assertIs(rows[2]["rag_correct"], True)
+
     def test_template_kosong_dan_id_berulang_ditolak(self):
         with tempfile.TemporaryDirectory() as folder:
             blank = write_test_csv(folder, [("TEST001", "", "", "", "", "", "", "")])
@@ -262,6 +274,46 @@ class RetrievalDetailTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("T1  Kapan X lahir?", out)
         self.assertIn("T2  Siapa ayah Y?", out)
+
+
+class PauseAndRetryTests(unittest.TestCase):
+    def test_jeda_antarsoal_tidak_setelah_soal_terakhir_dan_progres_dilaporkan(self):
+        shown = []
+        with tempfile.TemporaryDirectory() as folder, patch("src.evaluate.time.sleep") as sleep, \
+                patch("src.main.run_classic", lambda q: result("x")), patch("src.main.run_rag", lambda q: result("x")):
+            evaluate_all(write_test_csv(folder), pause=7, progress=lambda i, n, qid: shown.append((i, n, qid)))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [7, 7])  # 3 soal -> 2 jeda
+        self.assertEqual(shown, [(1, 3, "T1"), (2, 3, "T2"), (3, 3, "T3")])
+
+    def test_http_429_diulang_lalu_berhasil(self):
+        calls = {"n": 0}
+
+        def flaky(question):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise UnavailableError("Layanan LLM gagal merespons (HTTP 429).")
+            return result("Aceh")
+
+        with tempfile.TemporaryDirectory() as folder, patch("src.evaluate.time.sleep") as sleep, \
+                patch("src.main.run_classic", lambda q: result("x")), patch("src.main.run_rag", flaky):
+            rows = evaluate_all(write_test_csv(folder, ROWS[:1]), retries=3, retry_wait=5)
+        self.assertEqual(rows[0]["rag_answer"], "Aceh")
+        self.assertIsNone(rows[0]["error_reason"])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 5])
+
+    def test_429_yang_terus_berlanjut_dicatat_dan_galat_lain_tidak_diulang(self):
+        with tempfile.TemporaryDirectory() as folder, patch("src.evaluate.time.sleep") as sleep, \
+                patch("src.main.run_classic", lambda q: result("x")), \
+                patch("src.main.run_rag", lambda q: (_ for _ in ()).throw(UnavailableError("HTTP 429"))):
+            rows = evaluate_all(write_test_csv(folder, ROWS[:1]), retries=2, retry_wait=1)
+        self.assertIn("HTTP 429", rows[0]["error_reason"])
+        self.assertEqual(sleep.call_count, 2)  # dua ulangan lalu menyerah
+        with tempfile.TemporaryDirectory() as folder, patch("src.evaluate.time.sleep") as sleep, \
+                patch("src.main.run_classic", lambda q: result("x")), \
+                patch("src.main.run_rag", lambda q: (_ for _ in ()).throw(UnavailableError("HTTP 404"))):
+            rows = evaluate_all(write_test_csv(folder, ROWS[:1]), retries=2, retry_wait=1)
+        self.assertIn("HTTP 404", rows[0]["error_reason"])
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":
