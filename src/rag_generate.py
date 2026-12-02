@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,8 @@ _NUMBER_WORDS = {
 }
 
 _SUPPORT_STOPWORDS = {"di", "ke", "dari", "yang", "dan", "atau", "pada", "tahun", "tanggal", "sebagai"}
+
+_ABBREVIATIONS = {"dr", "drs", "ir", "prof", "h", "hj", "mr", "no", "dll", "dsb", "dst", "st", "kh", "tn", "ny", "nn"}
 
 
 def _load_dotenv(env_path: Path | None = None) -> dict[str, str]:
@@ -85,7 +88,13 @@ def build_prompt(question: str, passages: list[RetrievedPassage], q_info: Questi
         "Aturan jawaban:\n"
         f"- Tipe jawaban yang diharapkan: {answer_type}\n"
         f"- Petunjuk relasi pertanyaan: {cues_text}\n"
-        "- Berikan jawaban yang singkat, padat, dan sesuai tipe jawaban.\n"
+        "- Berikan jawaban singkat berupa entitas/frasa inti saja tanpa kalimat pengantar atau preposisi berlebih "
+        '(contoh: "3 Juli 1922" bukan "Taman Siswa didirikan pada 3 Juli 1922", '
+        '"Kapitan Paulus Tiahahu" bukan "Ayahnya adalah Kapitan Paulus Tiahahu").\n'
+        "- Pertahankan satuan atau keterangan ukuran bila tertulis pada teks sumber "
+        '(contoh: "12 tahun" bukan "12", "8 orang" bukan "8").\n'
+        "- Jika pertanyaan memakai nama sapaan/gelar tokoh yang merujuk pada tokoh yang sama di passage konteks "
+        "(misalnya Bung Tomo dan Sutomo), hubungkan keduanya secara akurat selama bukti tertulis di passage.\n"
         "- Salin kutipan kalimat atau frasa yang PERSIS SAMA (verbatim) dari passage terpilih ke field `evidence`.\n"
         "- Jika passage tidak memuat bukti yang cukup, kembalikan `found`: false serta `answer`, `passage_id`, dan `evidence` bernilai null.\n"
         "- Kembalikan HANYA objek JSON valid tanpa teks tambahan dengan format:\n"
@@ -95,18 +104,51 @@ def build_prompt(question: str, passages: list[RetrievedPassage], q_info: Questi
     )
 
 
-def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
-    """Kirim permintaan HTTP POST JSON dan kembalikan respons JSON."""
+def _retry_wait_seconds(error: urllib.error.HTTPError, attempt: int, base_delay: float) -> float:
+    """Hitung jeda tunggu sebelum mengulang permintaan HTTP 429/503."""
+    retry_after = error.headers.get("Retry-After") if error.headers else None
+    if retry_after:
+        try:
+            parsed = float(retry_after)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return base_delay * (attempt + 1)
+
+
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    max_retries: int = 0,
+    retry_delay: float = 5.0,
+) -> dict[str, Any]:
+    """Kirim permintaan HTTP POST JSON dengan User-Agent standar dan retry untuk HTTP 429/503."""
     data = json.dumps(payload).encode("utf-8")
-    req_headers = {"Content-Type": "application/json", **headers}
-    request = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        raise UnavailableError(f"Layanan LLM gagal merespons (HTTP {error.code}).") from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise UnavailableError("Gagal menghubungi layanan LLM atau koneksi timeout.") from error
+    req_headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0", **headers}
+
+    body: str | None = None
+    for attempt in range(max_retries + 1):
+        request = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as error:
+            if error.code in (429, 503) and attempt < max_retries:
+                wait_seconds = _retry_wait_seconds(error, attempt, retry_delay)
+                if wait_seconds > 0:
+                    time.sleep(wait_seconds)
+                continue
+            raise UnavailableError(f"Layanan LLM gagal merespons (HTTP {error.code}).") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise UnavailableError("Gagal menghubungi layanan LLM atau koneksi timeout.") from error
+
+    if body is None:
+        raise UnavailableError("Layanan LLM tidak mengembalikan respons.")
 
     try:
         parsed = json.loads(body)
@@ -150,6 +192,26 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
         except ValueError as error:
             raise UnavailableError("Nilai RAG_TIMEOUT harus berupa angka.") from error
 
+    max_retries = 2
+    retries_raw = _get_config("RAG_MAX_RETRIES", dotenv)
+    if retries_raw is not None:
+        try:
+            max_retries = int(retries_raw)
+            if max_retries < 0:
+                raise ValueError("negatif")
+        except ValueError as error:
+            raise UnavailableError("Nilai RAG_MAX_RETRIES harus berupa bilangan bulat >= 0.") from error
+
+    retry_delay = 5.0
+    delay_raw = _get_config("RAG_RETRY_DELAY", dotenv)
+    if delay_raw is not None:
+        try:
+            retry_delay = float(delay_raw)
+            if retry_delay < 0:
+                raise ValueError("negatif")
+        except ValueError as error:
+            raise UnavailableError("Nilai RAG_RETRY_DELAY harus berupa angka >= 0.") from error
+
     model_override = _get_config("RAG_MODEL", dotenv) or _get_config("LLM_MODEL", dotenv)
 
     if provider == "gemini":
@@ -162,7 +224,10 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
         }
-        data = _post_json(url, payload, {"x-goog-api-key": api_key}, timeout)
+        data = _post_json(
+            url, payload, {"x-goog-api-key": api_key}, timeout,
+            max_retries=max_retries, retry_delay=retry_delay,
+        )
         try:
             return data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError) as error:
@@ -185,7 +250,10 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
         }
-        data = _post_json(url, payload, {"Authorization": f"Bearer {api_key}"}, timeout)
+        data = _post_json(
+            url, payload, {"Authorization": f"Bearer {api_key}"}, timeout,
+            max_retries=max_retries, retry_delay=retry_delay,
+        )
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
@@ -204,7 +272,7 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
         "stream": False,
         "options": {"temperature": 0.0},
     }
-    data = _post_json(url, payload, {}, timeout)
+    data = _post_json(url, payload, {}, timeout, max_retries=max_retries, retry_delay=retry_delay)
     text = data.get("response")
     if not isinstance(text, str) or not text.strip():
         raise UnavailableError("Struktur respons Ollama tidak berisi teks jawaban.")
@@ -246,14 +314,27 @@ def _match_whitespace_collapsed(evidence: str, text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _ends_with_abbreviation(chunk: str) -> bool:
+    """Deteksi akhiran singkatan/inisial (mis. Drs., R. A., C.W.) agar tidak memecah kalimat."""
+    stripped = chunk.rstrip()
+    if not stripped:
+        return False
+    last = stripped.rsplit(None, 1)[-1]
+    return bool(re.fullmatch(r"(?:[A-Za-z]\.)+", last)) or last.rstrip(".").casefold() in _ABBREVIATIONS
+
+
 def _split_sentences_preserve(text: str) -> list[str]:
-    """Pecah passage menjadi potongan kalimat yang tetap merupakan substring persis."""
-    sentences: list[str] = []
+    """Pecah passage menjadi potongan kalimat verbatim tanpa memutus singkatan/inisial."""
+    spans: list[tuple[int, int]] = []
     for match in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", text):
-        chunk = match.group(0).strip()
-        if chunk:
-            sentences.append(chunk)
-    return sentences
+        start, end = match.start(), match.end()
+        if not text[start:end].strip():
+            continue
+        if spans and _ends_with_abbreviation(text[spans[-1][0]:spans[-1][1]]):
+            spans[-1] = (spans[-1][0], end)
+        else:
+            spans.append((start, end))
+    return [text[start:end].strip() for start, end in spans if text[start:end].strip()]
 
 
 def _resolve_passage_and_evidence(
@@ -317,12 +398,12 @@ def _fallback_check_answer_type(answer: str, answer_type: AnswerType) -> bool | 
 
 
 def _verify_answer_type(answer: str, answer_type: AnswerType) -> tuple[bool | None, str | None]:
-    """Gunakan check_answer_type milik Orang 3 dengan fallback bila modul belum siap."""
+    """Gunakan check_answer_type milik Orang 3 dengan fallback bila modul/dependensi belum siap."""
     try:
         from .check_answer import check_answer_type
 
         verdict = check_answer_type(answer, answer_type)
-    except UnavailableError:
+    except (UnavailableError, ImportError):
         verdict = _fallback_check_answer_type(answer, answer_type)
 
     if verdict is False:

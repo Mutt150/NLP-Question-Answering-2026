@@ -1,13 +1,26 @@
+from __future__ import annotations
+
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
 from src.contracts import Answer, QuestionInfo, RetrievedPassage, UnavailableError
+from src.experiment_rag_dev import _retrieve_passages
 from src.main import _attach_passage, run_rag
-from src.rag_generate import _load_dotenv, build_prompt, call_llm, parse_llm_response, rag_answer
+from src.rag_generate import (
+    _load_dotenv,
+    _post_json,
+    _split_sentences_preserve,
+    build_prompt,
+    call_llm,
+    parse_llm_response,
+    rag_answer,
+)
 
 PASSAGES: list[RetrievedPassage] = [
     {
@@ -190,3 +203,132 @@ class RagAnswerTests(unittest.TestCase):
         self.assertEqual(result["answer"], "Kapitan Paulus Tiahahu")
         self.assertEqual(result["passage_id"], "DOC015_P02")
         self.assertEqual(result["source"], PASSAGES[1]["source"])
+
+    def test_split_sentences_preserve_menjaga_singkatan_dan_inisial(self):
+        text = (
+            "Drs. Mohammad Hatta lahir di Bukittinggi. "
+            "R. A. Kartini menulis surat kepada Dr. C.W. Janssen di Belanda."
+        )
+        sentences = _split_sentences_preserve(text)
+        self.assertEqual(
+            sentences,
+            [
+                "Drs. Mohammad Hatta lahir di Bukittinggi.",
+                "R. A. Kartini menulis surat kepada Dr. C.W. Janssen di Belanda.",
+            ],
+        )
+        for sentence in sentences:
+            self.assertIn(sentence, text)
+
+    def test_fact_dari_check_answer_none_menjadi_needs_review(self):
+        fact_info: QuestionInfo = {
+            "answer_type": "FACT",
+            "keywords": ["perjanjian", "sultan", "hasanuddin"],
+            "relation_cues": [],
+        }
+        fact_passage: RetrievedPassage = {
+            "passage_id": "DOC014_P06",
+            "text": "Sultan Hasanuddin menandatangani Perjanjian Bungaya pada tanggal 18 November 1667 di Bungaya.",
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/Sultan_Hasanuddin",
+        }
+        payload = json.dumps({
+            "found": True,
+            "answer": "Perjanjian Bungaya",
+            "passage_id": "DOC014_P06",
+            "evidence": fact_passage["text"],
+        })
+        with patch("src.check_answer.check_answer_type", return_value=None):
+            result = rag_answer(
+                "Perjanjian apa yang ditandatangani Sultan Hasanuddin?",
+                [fact_passage],
+                fact_info,
+                llm_caller=lambda _p: payload,
+            )
+        self.assertEqual(result["status"], "needs_review")
+        self.assertIn("FACT", result["note"] or "")
+        attached = _attach_passage("Perjanjian apa yang ditandatangani Sultan Hasanuddin?", result, [fact_passage])
+        self.assertEqual(attached["answer"], "Perjanjian Bungaya")
+
+
+class ExperimentRetrieverSelectionTests(unittest.TestCase):
+    def test_auto_memakai_dense_jika_tersedia_dan_fallback_ke_tfidf(self):
+        with (
+            patch("src.experiment_rag_dev._call_dense", return_value=PASSAGES[:1]) as mock_dense,
+            patch("src.experiment_rag_dev._call_tfidf", return_value=PASSAGES[1:]) as mock_tfidf,
+        ):
+            name, hits = _retrieve_passages("Kapan Taman Siswa didirikan?", "auto", k=3)
+        self.assertEqual(name, "dense")
+        self.assertEqual(hits, PASSAGES[:1])
+        mock_dense.assert_called_once_with("Kapan Taman Siswa didirikan?", k=3)
+        mock_tfidf.assert_not_called()
+
+        with (
+            patch("src.experiment_rag_dev._call_dense", side_effect=UnavailableError("belum ada")),
+            patch("src.experiment_rag_dev._call_tfidf", return_value=PASSAGES[1:]) as mock_tfidf,
+        ):
+            name, hits = _retrieve_passages("Kapan Taman Siswa didirikan?", "auto", k=3)
+        self.assertEqual(name, "tfidf")
+        self.assertEqual(hits, PASSAGES[1:])
+        mock_tfidf.assert_called_once_with("Kapan Taman Siswa didirikan?", k=3)
+
+
+class _DummyResponse:
+    def __init__(self, body: str) -> None:
+        self._body = body.encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _DummyResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class HttpRetryTests(unittest.TestCase):
+    def test_post_json_mengirim_user_agent_dan_retry_429_berhasil(self):
+        seen_headers: list[dict[str, str]] = []
+        err_429 = urllib.error.HTTPError(
+            "https://api.example.com", 429, "Too Many Requests", {"Retry-After": "1"}, io.BytesIO(b"")
+        )
+        responses: list[object] = [err_429, _DummyResponse('{"ok": true}')]
+
+        def fake_urlopen(request, timeout=30.0):
+            seen_headers.append(dict(request.header_items()))
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with (
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("src.rag_generate.time.sleep") as mock_sleep,
+        ):
+            parsed = _post_json(
+                "https://api.example.com",
+                {"a": 1},
+                {"Authorization": "Bearer x"},
+                10.0,
+                max_retries=1,
+                retry_delay=5.0,
+            )
+        self.assertEqual(parsed, {"ok": True})
+        self.assertEqual(len(seen_headers), 2)
+        self.assertEqual(seen_headers[0].get("User-agent"), "Mozilla/5.0")
+        mock_sleep.assert_called_once_with(1.0)
+
+    def test_post_json_gagal_setelah_retry_429_habis(self):
+        def always_429(_request, timeout=30.0):
+            raise urllib.error.HTTPError(
+                "https://api.example.com", 429, "Too Many Requests", None, io.BytesIO(b"")
+            )
+
+        with (
+            patch("urllib.request.urlopen", side_effect=always_429),
+            patch("src.rag_generate.time.sleep") as mock_sleep,
+        ):
+            with self.assertRaisesRegex(UnavailableError, "429"):
+                _post_json("https://api.example.com", {"a": 1}, {}, 10.0, max_retries=2, retry_delay=2.0)
+        self.assertEqual(mock_sleep.call_count, 2)
