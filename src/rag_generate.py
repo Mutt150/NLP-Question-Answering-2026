@@ -218,7 +218,7 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
         api_key = _get_config("GEMINI_API_KEY", dotenv)
         if not api_key:
             raise UnavailableError("GEMINI_API_KEY belum diatur.")
-        model = model_override or _DEFAULT_MODELS["gemini"]
+        model = _get_config("GEMINI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["gemini"]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
@@ -238,13 +238,14 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             api_key = _get_config("GROQ_API_KEY", dotenv)
             default_url = "https://api.groq.com/openai/v1/chat/completions"
             url = _get_config("GROQ_BASE_URL", dotenv) or _get_config("LLM_BASE_URL", dotenv) or default_url
+            model = _get_config("GROQ_MODEL", dotenv) or model_override or _DEFAULT_MODELS["groq"]
         else:
             api_key = _get_config("OPENAI_API_KEY", dotenv)
             default_url = "https://api.openai.com/v1/chat/completions"
             url = _get_config("OPENAI_BASE_URL", dotenv) or _get_config("LLM_BASE_URL", dotenv) or default_url
+            model = _get_config("OPENAI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["openai"]
         if not api_key:
             raise UnavailableError(f"{provider.upper()}_API_KEY belum diatur.")
-        model = model_override or _DEFAULT_MODELS[provider]
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
@@ -260,7 +261,7 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             raise UnavailableError(f"Struktur respons {provider} tidak berisi teks jawaban.") from error
 
     # provider == "ollama"
-    model = model_override or _get_config("OLLAMA_MODEL", dotenv)
+    model = _get_config("OLLAMA_MODEL", dotenv) or model_override
     if not model:
         raise UnavailableError("OLLAMA_MODEL belum diatur.")
     base_url = (_get_config("OLLAMA_BASE_URL", dotenv) or "http://localhost:11434").rstrip("/")

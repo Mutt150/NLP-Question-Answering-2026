@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.contracts import Answer, QuestionInfo, RetrievedPassage, UnavailableError
-from src.experiment_rag_dev import _retrieve_passages
+from src.experiment_rag_dev import run_dev_experiment
 from src.main import _attach_passage, run_rag
 from src.rag_generate import (
     _load_dotenv,
@@ -81,6 +81,28 @@ class RagPromptAndConfigTests(unittest.TestCase):
         self.assertEqual(parse_llm_response(fenced)["answer"], "3 Juli 1922")
         with self.assertRaises(UnavailableError):
             parse_llm_response("bukan json sama sekali")
+
+    def test_call_llm_memprioritaskan_gemini_model_di_atas_rag_model(self):
+        fake_env = {
+            "RAG_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "gm-test-key",
+            "GEMINI_MODEL": "gemini-2.5-flash",
+            "RAG_MODEL": "openai/gpt-oss-120b",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_env = Path(tmpdir) / ".env"
+            with (
+                patch.dict(os.environ, fake_env, clear=True),
+                patch("src.rag_generate._ENV_PATH", missing_env),
+                patch(
+                    "src.rag_generate._post_json",
+                    return_value={"candidates": [{"content": {"parts": [{"text": '{"found": false}'}]}}]},
+                ) as mock_post,
+            ):
+                reply = call_llm("tes gemini")
+        self.assertEqual(reply, '{"found": false}')
+        called_url = mock_post.call_args[0][0]
+        self.assertIn("models/gemini-2.5-flash:generateContent", called_url)
 
 
 class RagAnswerTests(unittest.TestCase):
@@ -251,26 +273,27 @@ class RagAnswerTests(unittest.TestCase):
         self.assertEqual(attached["answer"], "Perjanjian Bungaya")
 
 
-class ExperimentRetrieverSelectionTests(unittest.TestCase):
-    def test_auto_memakai_dense_jika_tersedia_dan_fallback_ke_tfidf(self):
-        with (
-            patch("src.experiment_rag_dev._call_dense", return_value=PASSAGES[:1]) as mock_dense,
-            patch("src.experiment_rag_dev._call_tfidf", return_value=PASSAGES[1:]) as mock_tfidf,
-        ):
-            name, hits = _retrieve_passages("Kapan Taman Siswa didirikan?", "auto", k=3)
-        self.assertEqual(name, "dense")
-        self.assertEqual(hits, PASSAGES[:1])
-        mock_dense.assert_called_once_with("Kapan Taman Siswa didirikan?", k=3)
-        mock_tfidf.assert_not_called()
-
-        with (
-            patch("src.experiment_rag_dev._call_dense", side_effect=UnavailableError("belum ada")),
-            patch("src.experiment_rag_dev._call_tfidf", return_value=PASSAGES[1:]) as mock_tfidf,
-        ):
-            name, hits = _retrieve_passages("Kapan Taman Siswa didirikan?", "auto", k=3)
-        self.assertEqual(name, "tfidf")
-        self.assertEqual(hits, PASSAGES[1:])
-        mock_tfidf.assert_called_once_with("Kapan Taman Siswa didirikan?", k=3)
+class ExperimentRagDevTests(unittest.TestCase):
+    def test_experiment_memakai_retrieve_dense_tanpa_fallback_tfidf(self):
+        payload = json.dumps({
+            "found": True,
+            "answer": "3 Juli 1922",
+            "passage_id": "DOC001_P04",
+            "evidence": PASSAGES[0]["text"],
+        })
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_csv = Path(tmpdir) / "rag_dev.csv"
+            with (
+                patch("src.experiment_rag_dev._retrieve_dense", return_value=PASSAGES) as mock_dense,
+                patch("src.rag_generate.call_llm", return_value=payload),
+            ):
+                results = run_dev_experiment(limit=1, out_path=out_csv)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["status"], "answered")
+            self.assertEqual(results[0]["rag_answer"], "3 Juli 1922")
+            self.assertNotIn("retriever", results[0])
+            self.assertTrue(out_csv.is_file())
+            mock_dense.assert_called_once()
 
 
 class _DummyResponse:
