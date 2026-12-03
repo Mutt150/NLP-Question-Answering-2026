@@ -365,6 +365,47 @@ class NumeralAndSummaryTests(unittest.TestCase):
             results = evaluate_retrieval(path, lambda q, k=3: [{"passage_id": "DOC001_P04"}])
         self.assertEqual([(r["hit"], r["rank"]) for r in results], [(True, 1), (False, None)])
 
+class WholeNumberGradingTests(unittest.TestCase):
+    def test_bilangan_dinilai_utuh_bukan_per_angka(self):
+        for truth, answer in (("3 orang", "dua puluh tiga orang"), ("3 orang", "23 orang"), ("3", "2,3"),
+                              ("3 orang", "2-3 orang"), ("3", "2.3"), ("923", "1.923"), ("3", "13")):
+            with self.subTest(truth=truth, answer=answer):
+                self.assertIs(auto_grade(truth, answer), False)
+
+    def test_bilangan_yang_sama_tetap_benar_dalam_bentuk_berbeda(self):
+        for truth, answer in (("23 orang", "dua puluh tiga orang"), ("1000", "1.000"), ("1000", "seribu"),
+                              ("115", "seratus lima belas"), ("2000", "dua ribu"), ("17", "tujuh belas"),
+                              ("3 orang", "tiga orang"), ("8 orang", "delapan orang"), ("2,5", "2,5 km")):
+            with self.subTest(truth=truth, answer=answer):
+                self.assertIs(auto_grade(truth, answer), True)
+
+    def test_normalize_text_membaca_bilangan_majemuk(self):
+        self.assertEqual(normalize_text("dua puluh tiga"), "23")
+        self.assertEqual(normalize_text("tiga dua"), "3 2")  # urutan tidak wajar: tetap satu per satu
+        self.assertEqual(normalize_text("Kedelapan anaknya, tiga orang."), "8 anaknya 3 orang")
+
+
+class DetectFieldsTests(unittest.TestCase):
+    def test_header_dev_dengan_evidence_passage_id_dapat_dibaca_lewat_cli(self):
+        import contextlib
+        import io
+        from src.prepare_data import DEV_FIELDS
+        row = ("DEV1", "Kapan?", "DATE", "3 Juli 1922", "DOC001", "4", "Pada 3 Juli 1922.", "DOC001_P04")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("src.main.run_classic", lambda q: result("3 Juli 1922")), \
+                patch("src.main.run_rag", lambda q: result("3 Juli 1922")):
+            path = Path(folder) / "dev_gabungan.csv"
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow((*DEV_FIELDS, "evidence_passage_id"))
+                writer.writerow(row)
+            out = Path(folder) / "hasil.csv"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--dev", "--test", str(path), "--out", str(out)])
+            self.assertEqual(code, 0)
+            self.assertTrue(out.exists())
+
+
 
 if __name__ == "__main__":
     unittest.main()

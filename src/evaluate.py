@@ -40,20 +40,88 @@ NOT_FOUND_TRUTH = "tidak ditemukan"
 
 
 # Angka dalam kata (dan bentuk "ke-" seperti kedelapan) disamakan dengan angkanya: "tiga" = "3".
+# Bilangan majemuk dibaca utuh: "dua puluh tiga" = "23", bukan "2" dan "3" terpisah.
 _NUMBER_WORDS = {"nol": 0, "satu": 1, "dua": 2, "tiga": 3, "empat": 4, "lima": 5, "enam": 6, "tujuh": 7,
                  "delapan": 8, "sembilan": 9, "sepuluh": 10, "sebelas": 11}
+_UNITS = {word: value for word, value in _NUMBER_WORDS.items() if value <= 9}
+_COMPOUND_WORDS = {"belas", "puluh", "ratus", "ribu", "seratus", "seribu"}
+
+
+def _spoken_number(words: list[str]) -> int | None:
+    """Ubah rangkaian kata bilangan (mis. dua puluh tiga, seratus lima belas, dua ribu) jadi satu bilangan.
+    Kembalikan None bila urutannya bukan bilangan yang wajar."""
+    total = chunk = 0
+    pending = None  # satuan yang menunggu pengali (belas/puluh/ratus/ribu)
+    for word in words:
+        if word in _UNITS:
+            if pending is not None:
+                return None
+            pending = _UNITS[word]
+        elif word in ("sepuluh", "sebelas", "seratus"):
+            if pending is not None:
+                return None
+            chunk += {"sepuluh": 10, "sebelas": 11, "seratus": 100}[word]
+        elif word == "seribu":
+            if pending is not None:
+                return None
+            total += 1000
+        elif word in ("belas", "puluh", "ratus"):
+            if pending is None:
+                return None
+            chunk += 10 + pending if word == "belas" else pending * (10 if word == "puluh" else 100)
+            pending = None
+        elif word == "ribu":
+            value = chunk + (pending or 0)
+            if value == 0:
+                return None
+            total += value * 1000
+            chunk, pending = 0, None
+        else:
+            return None
+    return total + chunk + (pending or 0)
+
+
+def _is_number_word(token: str) -> bool:
+    return token in _NUMBER_WORDS or token in _COMPOUND_WORDS
+
+
+def _tokenize_numbers(tokens: list[str]) -> list[str]:
+    """Samakan kata bilangan dengan angka. Rangkaian kata bilangan yang berurutan dibaca sebagai satu bilangan."""
+    result: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        word = token[2:] if token.startswith("ke") and token[2:] in _NUMBER_WORDS else token
+        if not _is_number_word(word):
+            result.append(token)
+            index += 1
+            continue
+        run = [word]
+        end = index + 1
+        while end < len(tokens) and _is_number_word(tokens[end]):
+            run.append(tokens[end])
+            end += 1
+        value = _spoken_number(run)
+        if value is not None:
+            result.append(str(value))
+        else:  # rangkaian tidak wajar: ubah kata satu per satu seperti biasa
+            result.extend(str(_NUMBER_WORDS[w]) if w in _NUMBER_WORDS else w for w in run)
+        index = end
+    return result
 
 
 def normalize_text(text: str, numerals: bool = True) -> str:
-    """Huruf kecil, tanda baca dibuang, spasi dirapikan; bila `numerals`, kata bilangan 0-11 diubah jadi angka."""
+    """Huruf kecil, tanda baca dibuang, spasi dirapikan; bila `numerals`, kata bilangan diubah jadi angka.
+
+    Angka dibaca utuh: pemisah ribuan dibuang ("1.923" = "1923"), sedangkan desimal atau rentang ("2,3",
+    "2-3", "2.3") tetap satu token ("2_3") sehingga tidak pernah sama dengan "3" atau "23".
+    """
     text = unicodedata.normalize("NFKC", text).casefold()
-    tokens = []
-    for token in re.sub(r"[^\w\s]", " ", text).split():
-        if numerals:
-            word = token[2:] if token.startswith("ke") and token[2:] in _NUMBER_WORDS else token
-            if word in _NUMBER_WORDS:
-                token = str(_NUMBER_WORDS[word])
-        tokens.append(token)
+    text = re.sub(r"(?<![\d.,])\d{1,3}(?:\.\d{3})+(?!\d)", lambda m: m.group().replace(".", ""), text)
+    text = re.sub(r"(?<=\d)[.,\-\u2013](?=\d)", "_", text)
+    tokens = re.sub(r"[^\w\s]", " ", text).split()
+    if numerals:
+        tokens = _tokenize_numbers(tokens)
     return " ".join(tokens)
 
 
@@ -97,10 +165,17 @@ def _run_system(run, question: str, retries: int = 0, retry_wait: float = 30.0,
     return result["answer"], result["passage_id"], None, note
 
 
-def _detect_test_fields(path: Path) -> tuple[str, ...]:
+def _detect_fields(path: Path, base: tuple[str, ...]) -> tuple[str, ...]:
+    """Kolom `base`, atau `base` + evidence_passage_id bila itu yang ada di header (hasil merge_questions,
+    data/processed/qa_dev.csv). Header lain dikembalikan sebagai `base` agar read_rows memberi pesan galat."""
     with Path(path).open(encoding="utf-8-sig", newline="") as handle:
         header = tuple(next(csv.reader(handle), ()))
-    return TEST_FIELDS_WITH_ID if header == TEST_FIELDS_WITH_ID else TEST_FIELDS
+    with_id = base if base[-1:] == ("evidence_passage_id",) else (*base, "evidence_passage_id")
+    return with_id if header == with_id else base
+
+
+def _detect_test_fields(path: Path) -> tuple[str, ...]:
+    return _detect_fields(path, TEST_FIELDS)
 
 
 def evaluate_all(qa_test: Path, fields: tuple[str, ...] | None = None, pause: float = 0.0,
@@ -113,7 +188,7 @@ def evaluate_all(qa_test: Path, fields: tuple[str, ...] | None = None, pause: fl
     # Orang 5 (rag_answer). Kode di sini tidak perlu diganti saat modul mereka masuk.
     from .main import run_classic, run_rag
 
-    questions = read_rows(Path(qa_test), fields or _detect_test_fields(qa_test))
+    questions = read_rows(Path(qa_test), _detect_fields(qa_test, fields or TEST_FIELDS))
     if len({q["question_id"] for q in questions}) != len(questions):
         raise ValueError("question_id berulang di berkas uji.")
 
