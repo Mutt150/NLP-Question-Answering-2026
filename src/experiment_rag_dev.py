@@ -1,13 +1,14 @@
 """Skrip uji mandiri modul RAG (Orang 5) pada 25 soal DEV.
 
 Menggunakan retrieve_dense milik Orang 4 dan rag_answer milik Orang 5.
-Jalankan: python -m src.experiment_rag_dev [--limit 5] [--pause 5]
+Jalankan: python -m src.experiment_rag_dev [--limit 5] [--pause 6] [--out results/coba.csv] [--force]
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 from .contracts import RetrievedPassage, UnavailableError
 from .prepare_data import DATA_DIR
 from .question_processing import analyze_question
-from .rag_generate import rag_answer
+from .rag_generate import get_active_model, rag_answer
 
 DEFAULT_DEV_PATH = DATA_DIR / "processed" / "qa_dev.csv"
 DEFAULT_OUT_PATH = DATA_DIR.parent / "results" / "rag_dev.csv"
@@ -26,6 +27,7 @@ OUT_FIELDS = (
     "ground_truth",
     "expected_passage_id",
     "retrieved_ids",
+    "model",
     "status",
     "rag_answer",
     "rag_passage_id",
@@ -40,15 +42,34 @@ def _retrieve_dense(question: str, k: int = 3) -> list[RetrievedPassage]:
     return retrieve_dense(question, k=k)
 
 
+def _active_model_label() -> str:
+    try:
+        provider, model = get_active_model()
+        return f"{provider}:{model}"
+    except UnavailableError:
+        return "unavailable"
+
+
 def run_dev_experiment(
     limit: int | None = None,
     out_path: Path = DEFAULT_OUT_PATH,
     pause: float = 0.0,
+    force: bool = False,
 ) -> list[dict[str, str]]:
+    out_path = Path(out_path)
+    if out_path.exists() and not force:
+        raise FileExistsError(
+            f"{out_path} sudah ada dan dilindungi agar tidak tertimpa. "
+            "Gunakan --out <path_baru> atau --force untuk menimpa."
+        )
+
     with DEFAULT_DEV_PATH.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     if limit is not None:
         rows = rows[:limit]
+
+    model_label = _active_model_label()
+    print(f"Model aktif: {model_label}")
 
     results: list[dict[str, str]] = []
     counts: Counter[str] = Counter()
@@ -85,6 +106,7 @@ def run_dev_experiment(
             "ground_truth": row["ground_truth"],
             "expected_passage_id": row["evidence_passage_id"],
             "retrieved_ids": retrieved_ids,
+            "model": model_label,
             "status": status,
             "rag_answer": rag_ans,
             "rag_passage_id": rag_pid,
@@ -98,7 +120,7 @@ def run_dev_experiment(
         writer.writeheader()
         writer.writerows(results)
 
-    print(f"\nRingkasan ({len(results)} soal): {dict(counts)}")
+    print(f"\nRingkasan ({len(results)} soal, model={model_label}): {dict(counts)}")
     print(f"Hasil disimpan ke {out_path}")
     return results
 
@@ -114,8 +136,23 @@ def main(argv: list[str] | None = None) -> int:
         dest="pause",
         help="Jeda (detik) antarsoal untuk menghindari HTTP 429 pada layanan LLM.",
     )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT_PATH,
+        help=f"Lokasi CSV keluaran (default: {DEFAULT_OUT_PATH}).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Izinkan menimpa berkas --out jika sudah ada.",
+    )
     args = parser.parse_args(argv)
-    run_dev_experiment(limit=args.limit, pause=args.pause)
+    try:
+        run_dev_experiment(limit=args.limit, out_path=args.out, pause=args.pause, force=args.force)
+    except FileExistsError as error:
+        print(error, file=sys.stderr)
+        return 2
     return 0
 
 

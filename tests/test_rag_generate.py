@@ -6,11 +6,12 @@ import os
 import tempfile
 import unittest
 import urllib.error
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
 from src.contracts import Answer, QuestionInfo, RetrievedPassage, UnavailableError
-from src.experiment_rag_dev import run_dev_experiment
+from src.experiment_rag_dev import main as experiment_main, run_dev_experiment
 from src.main import _attach_passage, run_rag
 from src.rag_generate import (
     _load_dotenv,
@@ -76,11 +77,19 @@ class RagPromptAndConfigTests(unittest.TestCase):
             self.assertEqual(loaded["GEMINI_API_KEY"], "rahasia-123")
             self.assertEqual(loaded["RAG_MODEL"], "gemini-2.5-flash")
 
+    def test_build_prompt_tidak_membocorkan_contoh_jawaban_dev(self):
+        prompt = build_prompt("Kapan tokoh itu lahir?", PASSAGES[:1], Q_DATE)
+        for leaked in ("3 Juli 1922", "12 tahun", "Kapitan Paulus Tiahahu", "8 orang", "Bung Tomo", "Sutomo"):
+            self.assertNotIn(leaked, prompt.replace(PASSAGES[0]["text"], ""))
+        self.assertIn("entitas atau frasa inti", prompt)
+        self.assertIn("satuan", prompt)
+
     def test_parse_llm_response_code_fence_dan_error(self):
-        fenced = '```json\n{"found": true, "answer": "3 Juli 1922"}\n```'
+        fenced = '```json\n{"found": true, "answer": "3 Juli 1922", "passage_id": "DOC001_P04", "evidence": "Pada 3 Juli 1922"}\n```'
         self.assertEqual(parse_llm_response(fenced)["answer"], "3 Juli 1922")
-        with self.assertRaises(UnavailableError):
-            parse_llm_response("bukan json sama sekali")
+        for invalid in ("bukan json sama sekali", "{}", '{"found": true}', '{"found": "ya", "answer": "x", "passage_id": "p", "evidence": "e"}'):
+            with self.subTest(invalid=invalid), self.assertRaises(UnavailableError):
+                parse_llm_response(invalid)
 
     def test_call_llm_memprioritaskan_gemini_model_di_atas_rag_model(self):
         fake_env = {
@@ -202,12 +211,54 @@ class RagAnswerTests(unittest.TestCase):
                 checked = rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=lambda _p: wrong_type_payload)
                 self.assertEqual(checked["status"], "needs_review")
 
-    def test_kegagalan_llm_meneruskan_unavailable_error(self):
+    def test_kegagalan_llm_dan_json_kosong_meneruskan_unavailable_error(self):
         def broken_llm(_prompt: str) -> str:
             raise UnavailableError("API timeout")
 
         with self.assertRaises(UnavailableError):
             rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=broken_llm)
+        with self.assertRaises(UnavailableError):
+            rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=lambda _p: "{}")
+
+    def test_tanggal_atau_angka_beda_dengan_bukti_jadi_needs_review(self):
+        # Kasus uji dari review tim: jawaban "3 Juli 2001" vs bukti "3 Juli 1922"
+        wrong_year_payload = json.dumps({
+            "found": True,
+            "answer": "3 Juli 2001",
+            "passage_id": "DOC001_P04",
+            "evidence": PASSAGES[0]["text"],
+        })
+        result = rag_answer("Kapan Taman Siswa didirikan?", PASSAGES, Q_DATE, llm_caller=lambda _p: wrong_year_payload)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertIn("Angka atau tanggal", result["note"] or "")
+        _attach_passage("Kapan Taman Siswa didirikan?", result, PASSAGES)
+
+        wrong_month_payload = json.dumps({
+            "found": True,
+            "answer": "3 Agustus 1922",
+            "passage_id": "DOC001_P04",
+            "evidence": PASSAGES[0]["text"],
+        })
+        result_month = rag_answer("Kapan Taman Siswa didirikan?", PASSAGES, Q_DATE, llm_caller=lambda _p: wrong_month_payload)
+        self.assertEqual(result_month["status"], "needs_review")
+        self.assertIn("Angka atau tanggal", result_month["note"] or "")
+
+        num_info: QuestionInfo = {"answer_type": "NUMBER", "keywords": ["usia"], "relation_cues": []}
+        num_passage: RetrievedPassage = {
+            "passage_id": "DOC002_P02",
+            "text": "Sampai usia 12 tahun, Kartini diperbolehkan bersekolah di Europeesche Lagere School (ELS).",
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/R.A._Kartini",
+        }
+        wrong_num_payload = json.dumps({
+            "found": True,
+            "answer": "15 tahun",
+            "passage_id": "DOC002_P02",
+            "evidence": num_passage["text"],
+        })
+        result_num = rag_answer("Sampai usia berapa?", [num_passage], num_info, llm_caller=lambda _p: wrong_num_payload)
+        self.assertEqual(result_num["status"], "needs_review")
+        self.assertIn("Angka atau tanggal", result_num["note"] or "")
 
     def test_integrasi_end_to_end_run_rag(self):
         payload = json.dumps({
@@ -274,7 +325,7 @@ class RagAnswerTests(unittest.TestCase):
 
 
 class ExperimentRagDevTests(unittest.TestCase):
-    def test_experiment_memakai_retrieve_dense_tanpa_fallback_tfidf(self):
+    def test_experiment_memakai_retrieve_dense_tanpa_fallback_tfidf_dan_catat_model(self):
         payload = json.dumps({
             "found": True,
             "answer": "3 Juli 1922",
@@ -285,15 +336,52 @@ class ExperimentRagDevTests(unittest.TestCase):
             out_csv = Path(tmpdir) / "rag_dev.csv"
             with (
                 patch("src.experiment_rag_dev._retrieve_dense", return_value=PASSAGES) as mock_dense,
+                patch("src.experiment_rag_dev.get_active_model", return_value=("groq", "openai/gpt-oss-120b")),
                 patch("src.rag_generate.call_llm", return_value=payload),
             ):
                 results = run_dev_experiment(limit=1, out_path=out_csv)
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["status"], "answered")
             self.assertEqual(results[0]["rag_answer"], "3 Juli 1922")
+            self.assertEqual(results[0]["model"], "groq:openai/gpt-oss-120b")
             self.assertNotIn("retriever", results[0])
             self.assertTrue(out_csv.is_file())
+            self.assertIn("groq:openai/gpt-oss-120b", out_csv.read_text(encoding="utf-8-sig"))
             mock_dense.assert_called_once()
+
+    def test_experiment_melindungi_file_lama_kecuali_dengan_force(self):
+        payload = json.dumps({
+            "found": True,
+            "answer": "3 Juli 1922",
+            "passage_id": "DOC001_P04",
+            "evidence": PASSAGES[0]["text"],
+        })
+        with tempfile.TemporaryDirectory() as tmpdir:
+            existing_csv = Path(tmpdir) / "rag_dev.csv"
+            existing_csv.write_text("konten lama 25 baris", encoding="utf-8")
+            with (
+                patch("src.experiment_rag_dev._retrieve_dense") as mock_dense,
+                patch("src.rag_generate.call_llm") as mock_llm,
+            ):
+                with self.assertRaises(FileExistsError):
+                    run_dev_experiment(limit=1, out_path=existing_csv)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    code = experiment_main(["--limit", "1", "--out", str(existing_csv)])
+            self.assertEqual(code, 2)
+            self.assertIn("--force", stderr.getvalue())
+            self.assertEqual(existing_csv.read_text(encoding="utf-8"), "konten lama 25 baris")
+            mock_dense.assert_not_called()
+            mock_llm.assert_not_called()
+
+            with (
+                patch("src.experiment_rag_dev._retrieve_dense", return_value=PASSAGES),
+                patch("src.experiment_rag_dev.get_active_model", return_value=("gemini", "gemini-2.5-flash")),
+                patch("src.rag_generate.call_llm", return_value=payload),
+            ):
+                code = experiment_main(["--limit", "1", "--out", str(existing_csv), "--force"])
+            self.assertEqual(code, 0)
+            self.assertIn("gemini:gemini-2.5-flash", existing_csv.read_text(encoding="utf-8-sig"))
 
 
 class _DummyResponse:

@@ -37,6 +37,9 @@ _SUPPORT_STOPWORDS = {"di", "ke", "dari", "yang", "dan", "atau", "pada", "tahun"
 
 _ABBREVIATIONS = {"dr", "drs", "ir", "prof", "h", "hj", "mr", "no", "dll", "dsb", "dst", "st", "kh", "tn", "ny", "nn"}
 
+_REQUIRED_LLM_KEYS = frozenset({"found", "answer", "passage_id", "evidence"})
+_MONTH_RE = re.compile(r"\b(?:" + "|".join(_MONTH_NAMES) + r")\b")
+
 
 def _load_dotenv(env_path: Path | None = None) -> dict[str, str]:
     """Baca pasangan KEY=VALUE dari file .env tanpa mengubah os.environ."""
@@ -88,13 +91,10 @@ def build_prompt(question: str, passages: list[RetrievedPassage], q_info: Questi
         "Aturan jawaban:\n"
         f"- Tipe jawaban yang diharapkan: {answer_type}\n"
         f"- Petunjuk relasi pertanyaan: {cues_text}\n"
-        "- Berikan jawaban singkat berupa entitas/frasa inti saja tanpa kalimat pengantar atau preposisi berlebih "
-        '(contoh: "3 Juli 1922" bukan "Taman Siswa didirikan pada 3 Juli 1922", '
-        '"Kapitan Paulus Tiahahu" bukan "Ayahnya adalah Kapitan Paulus Tiahahu").\n'
-        "- Pertahankan satuan atau keterangan ukuran bila tertulis pada teks sumber "
-        '(contoh: "12 tahun" bukan "12", "8 orang" bukan "8").\n'
-        "- Jika pertanyaan memakai nama sapaan/gelar tokoh yang merujuk pada tokoh yang sama di passage konteks "
-        "(misalnya Bung Tomo dan Sutomo), hubungkan keduanya secara akurat selama bukti tertulis di passage.\n"
+        "- Berikan jawaban singkat berupa entitas atau frasa inti saja tanpa kalimat pengantar atau preposisi berlebih.\n"
+        "- Pertahankan satuan atau keterangan ukuran bila tertulis pada teks sumber.\n"
+        "- Jika pertanyaan memakai nama sapaan, gelar, atau nama lain dari tokoh pada passage konteks, "
+        "hubungkan secara akurat selama bukti tertulis di passage.\n"
         "- Salin kutipan kalimat atau frasa yang PERSIS SAMA (verbatim) dari passage terpilih ke field `evidence`.\n"
         "- Jika passage tidak memuat bukti yang cukup, kembalikan `found`: false serta `answer`, `passage_id`, dan `evidence` bernilai null.\n"
         "- Kembalikan HANYA objek JSON valid tanpa teks tambahan dengan format:\n"
@@ -181,6 +181,28 @@ def _resolve_provider(dotenv: dict[str, str]) -> str:
     )
 
 
+def _resolve_model(provider: str, dotenv: dict[str, str]) -> str:
+    """Tentukan nama model untuk provider terpilih (prioritas variabel per-provider lalu RAG_MODEL)."""
+    model_override = _get_config("RAG_MODEL", dotenv) or _get_config("LLM_MODEL", dotenv)
+    if provider == "gemini":
+        return _get_config("GEMINI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["gemini"]
+    if provider == "groq":
+        return _get_config("GROQ_MODEL", dotenv) or model_override or _DEFAULT_MODELS["groq"]
+    if provider == "openai":
+        return _get_config("OPENAI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["openai"]
+    model = _get_config("OLLAMA_MODEL", dotenv) or model_override
+    if not model:
+        raise UnavailableError("OLLAMA_MODEL belum diatur.")
+    return model
+
+
+def get_active_model() -> tuple[str, str]:
+    """Kembalikan pasangan (provider, model) yang sedang aktif dari konfigurasi."""
+    dotenv = _load_dotenv()
+    provider = _resolve_provider(dotenv)
+    return provider, _resolve_model(provider, dotenv)
+
+
 def call_llm(prompt: str, timeout: float = 30.0) -> str:
     """Panggil LLM tanpa dependensi eksternal melalui REST API penyedia yang dikonfigurasi."""
     dotenv = _load_dotenv()
@@ -212,13 +234,12 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
         except ValueError as error:
             raise UnavailableError("Nilai RAG_RETRY_DELAY harus berupa angka >= 0.") from error
 
-    model_override = _get_config("RAG_MODEL", dotenv) or _get_config("LLM_MODEL", dotenv)
+    model = _resolve_model(provider, dotenv)
 
     if provider == "gemini":
         api_key = _get_config("GEMINI_API_KEY", dotenv)
         if not api_key:
             raise UnavailableError("GEMINI_API_KEY belum diatur.")
-        model = _get_config("GEMINI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["gemini"]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
@@ -238,12 +259,10 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             api_key = _get_config("GROQ_API_KEY", dotenv)
             default_url = "https://api.groq.com/openai/v1/chat/completions"
             url = _get_config("GROQ_BASE_URL", dotenv) or _get_config("LLM_BASE_URL", dotenv) or default_url
-            model = _get_config("GROQ_MODEL", dotenv) or model_override or _DEFAULT_MODELS["groq"]
         else:
             api_key = _get_config("OPENAI_API_KEY", dotenv)
             default_url = "https://api.openai.com/v1/chat/completions"
             url = _get_config("OPENAI_BASE_URL", dotenv) or _get_config("LLM_BASE_URL", dotenv) or default_url
-            model = _get_config("OPENAI_MODEL", dotenv) or model_override or _DEFAULT_MODELS["openai"]
         if not api_key:
             raise UnavailableError(f"{provider.upper()}_API_KEY belum diatur.")
         payload = {
@@ -261,9 +280,6 @@ def call_llm(prompt: str, timeout: float = 30.0) -> str:
             raise UnavailableError(f"Struktur respons {provider} tidak berisi teks jawaban.") from error
 
     # provider == "ollama"
-    model = _get_config("OLLAMA_MODEL", dotenv) or model_override
-    if not model:
-        raise UnavailableError("OLLAMA_MODEL belum diatur.")
     base_url = (_get_config("OLLAMA_BASE_URL", dotenv) or "http://localhost:11434").rstrip("/")
     url = f"{base_url}/api/generate"
     payload = {
@@ -302,6 +318,10 @@ def parse_llm_response(raw_text: str) -> dict[str, Any]:
 
     if not isinstance(parsed, dict):
         raise UnavailableError("Respons LLM kosong atau bukan JSON yang valid.")
+    if not _REQUIRED_LLM_KEYS.issubset(parsed) or not isinstance(parsed["found"], bool):
+        raise UnavailableError(
+            "Format JSON dari LLM tidak lengkap (wajib memuat found bertipe boolean, answer, passage_id, dan evidence)."
+        )
     return parsed
 
 
@@ -414,16 +434,34 @@ def _verify_answer_type(answer: str, answer_type: AnswerType) -> tuple[bool | No
     return True, None
 
 
+def _check_date_number_consistency(answer: str, evidence: str) -> bool:
+    """Pastikan seluruh angka dan nama bulan pada jawaban juga muncul pada kutipan bukti."""
+    answer_nums = re.findall(r"\d+", answer)
+    if answer_nums:
+        evidence_nums = set(re.findall(r"\d+", evidence))
+        if any(num not in evidence_nums for num in answer_nums):
+            return False
+
+    answer_months = _MONTH_RE.findall(answer.lower())
+    if answer_months:
+        evidence_months = set(_MONTH_RE.findall(evidence.lower()))
+        if any(month not in evidence_months for month in answer_months):
+            return False
+
+    return True
+
+
 def _check_answer_support(answer: str, evidence: str, passage_text: str) -> bool:
-    """Pastikan token inti jawaban muncul di teks passage sumber."""
+    """Pastikan token inti jawaban muncul sebagai kata utuh di teks passage sumber."""
+    haystack_tokens = set(re.findall(r"\w+", (evidence + " " + passage_text).lower()))
     tokens = [
         tok for tok in re.findall(r"\w+", answer.lower())
         if tok not in _SUPPORT_STOPWORDS
     ]
     if not tokens:
-        return answer.strip().lower() in passage_text.lower()
-    haystack = (evidence + " " + passage_text).lower()
-    matched = sum(1 for tok in tokens if tok in haystack)
+        raw_tokens = set(re.findall(r"\w+", answer.lower()))
+        return bool(raw_tokens) and raw_tokens.issubset(haystack_tokens)
+    matched = sum(1 for tok in tokens if tok in haystack_tokens)
     return (matched / len(tokens)) >= 0.5
 
 
@@ -496,11 +534,15 @@ def rag_answer(
     if type_note:
         notes.append(type_note)
 
+    date_num_ok = _check_date_number_consistency(answer_text, evidence)
+    if not date_num_ok:
+        notes.append("Angka atau tanggal pada jawaban tidak cocok dengan kutipan bukti.")
+
     supported = _check_answer_support(answer_text, evidence, passage["text"])
     if not supported:
         notes.append("Sebagian kata kunci jawaban tidak ditemukan secara langsung di passage.")
 
-    needs_review = (not exact_quote) or (type_ok is not True) or (not supported)
+    needs_review = (not exact_quote) or (type_ok is not True) or (not date_num_ok) or (not supported)
     return {
         "status": "needs_review" if needs_review else "answered",
         "answer": answer_text,
