@@ -33,12 +33,19 @@ _NUMBER_WORDS = {
     "miliar", "pertama", "kedua", "ketiga", "keempat", "kelima",
 }
 
-_SUPPORT_STOPWORDS = {"di", "ke", "dari", "yang", "dan", "atau", "pada", "tahun", "tanggal", "sebagai"}
-
 _ABBREVIATIONS = {"dr", "drs", "ir", "prof", "h", "hj", "mr", "no", "dll", "dsb", "dst", "st", "kh", "tn", "ny", "nn"}
 
 _REQUIRED_LLM_KEYS = frozenset({"found", "answer", "passage_id", "evidence"})
-_MONTH_RE = re.compile(r"\b(?:" + "|".join(_MONTH_NAMES) + r")\b")
+_MONTH_PATTERN = "|".join(_MONTH_NAMES)
+_MONTH_RE = re.compile(rf"\b(?:{_MONTH_PATTERN})\b")
+_FULL_DATE_RE = re.compile(rf"\b(\d{{1,2}})\s+({_MONTH_PATTERN})\s+(\d{{3,4}})\b", re.IGNORECASE)
+_DAY_MONTH_RE = re.compile(rf"\b(\d{{1,2}})\s+({_MONTH_PATTERN})\b", re.IGNORECASE)
+_MONTH_YEAR_RE = re.compile(rf"\b({_MONTH_PATTERN})\s+(\d{{3,4}})\b", re.IGNORECASE)
+_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b")
+_NUMBER_UNIT_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)?)\s+(tahun|bulan|hari|abad|orang|anak|putra|putri|kali|persen|km|meter|m)\b",
+    re.IGNORECASE,
+)
 
 
 def _load_dotenv(env_path: Path | None = None) -> dict[str, str]:
@@ -322,6 +329,12 @@ def parse_llm_response(raw_text: str) -> dict[str, Any]:
         raise UnavailableError(
             "Format JSON dari LLM tidak lengkap (wajib memuat found bertipe boolean, answer, passage_id, dan evidence)."
         )
+    if parsed["found"] is True:
+        raw_ans = parsed.get("answer")
+        if not isinstance(raw_ans, str) or not raw_ans.strip():
+            raise UnavailableError(
+                "Format JSON dari LLM tidak konsisten: found bernilai true tetapi answer kosong atau null."
+            )
     return parsed
 
 
@@ -435,7 +448,67 @@ def _verify_answer_type(answer: str, answer_type: AnswerType) -> tuple[bool | No
 
 
 def _check_date_number_consistency(answer: str, evidence: str) -> bool:
-    """Pastikan seluruh angka dan nama bulan pada jawaban juga muncul pada kutipan bukti."""
+    """Pastikan angka, bulan, dan kesatuan tanggal pada jawaban cocok dengan kutipan bukti."""
+    answer_full_dates = {
+        (int(day), month.lower(), year)
+        for day, month, year in _FULL_DATE_RE.findall(answer)
+    }
+    if answer_full_dates:
+        evidence_full_dates = {
+            (int(day), month.lower(), year)
+            for day, month, year in _FULL_DATE_RE.findall(evidence)
+        }
+        if not answer_full_dates.issubset(evidence_full_dates):
+            return False
+
+    answer_month_years = {
+        (month.lower(), year)
+        for month, year in _MONTH_YEAR_RE.findall(answer)
+    }
+    if answer_month_years:
+        evidence_month_years = {
+            (month.lower(), year)
+            for month, year in _MONTH_YEAR_RE.findall(evidence)
+        }
+        if not answer_month_years.issubset(evidence_month_years):
+            return False
+
+    answer_day_months = {
+        (int(day), month.lower())
+        for day, month in _DAY_MONTH_RE.findall(answer)
+    }
+    if answer_day_months:
+        evidence_day_months = {
+            (int(day), month.lower())
+            for day, month in _DAY_MONTH_RE.findall(evidence)
+        }
+        if not answer_day_months.issubset(evidence_day_months):
+            return False
+
+    answer_numeric_dates = {
+        (int(part1), int(part2), year)
+        for part1, part2, year in _NUMERIC_DATE_RE.findall(answer)
+    }
+    if answer_numeric_dates:
+        evidence_numeric_dates = {
+            (int(part1), int(part2), year)
+            for part1, part2, year in _NUMERIC_DATE_RE.findall(evidence)
+        }
+        if not answer_numeric_dates.issubset(evidence_numeric_dates):
+            return False
+
+    answer_num_units = {
+        (num, unit.lower())
+        for num, unit in _NUMBER_UNIT_RE.findall(answer)
+    }
+    if answer_num_units:
+        evidence_num_units = {
+            (num, unit.lower())
+            for num, unit in _NUMBER_UNIT_RE.findall(evidence)
+        }
+        if not answer_num_units.issubset(evidence_num_units):
+            return False
+
     answer_nums = re.findall(r"\d+", answer)
     if answer_nums:
         evidence_nums = set(re.findall(r"\d+", evidence))
@@ -451,18 +524,19 @@ def _check_date_number_consistency(answer: str, evidence: str) -> bool:
     return True
 
 
-def _check_answer_support(answer: str, evidence: str, passage_text: str) -> bool:
-    """Pastikan token inti jawaban muncul sebagai kata utuh di teks passage sumber."""
-    haystack_tokens = set(re.findall(r"\w+", (evidence + " " + passage_text).lower()))
-    tokens = [
-        tok for tok in re.findall(r"\w+", answer.lower())
-        if tok not in _SUPPORT_STOPWORDS
-    ]
-    if not tokens:
-        raw_tokens = set(re.findall(r"\w+", answer.lower()))
-        return bool(raw_tokens) and raw_tokens.issubset(haystack_tokens)
-    matched = sum(1 for tok in tokens if tok in haystack_tokens)
-    return (matched / len(tokens)) >= 0.5
+def _normalize_phrase(text: str) -> str:
+    """Normalisasi teks menjadi deretan token huruf kecil tanpa tanda baca untuk cek frasa."""
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
+def _check_answer_support(answer: str, evidence: str, passage_text: str = "") -> bool:
+    """Pastikan frasa jawaban muncul utuh berurutan di dalam kutipan bukti yang dipilih."""
+    del passage_text
+    norm_answer = _normalize_phrase(answer)
+    norm_evidence = _normalize_phrase(evidence)
+    if not norm_answer or not norm_evidence:
+        return False
+    return f" {norm_answer} " in f" {norm_evidence} "
 
 
 def _is_not_found_answer(found_flag: Any, answer_text: str | None) -> bool:
@@ -539,8 +613,8 @@ def rag_answer(
         notes.append("Angka atau tanggal pada jawaban tidak cocok dengan kutipan bukti.")
 
     supported = _check_answer_support(answer_text, evidence, passage["text"])
-    if not supported:
-        notes.append("Sebagian kata kunci jawaban tidak ditemukan secara langsung di passage.")
+    if not supported and date_num_ok:
+        notes.append("Jawaban tidak didukung secara langsung oleh kutipan bukti yang dipilih.")
 
     needs_review = (not exact_quote) or (type_ok is not True) or (not date_num_ok) or (not supported)
     return {

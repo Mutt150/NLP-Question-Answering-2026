@@ -87,7 +87,14 @@ class RagPromptAndConfigTests(unittest.TestCase):
     def test_parse_llm_response_code_fence_dan_error(self):
         fenced = '```json\n{"found": true, "answer": "3 Juli 1922", "passage_id": "DOC001_P04", "evidence": "Pada 3 Juli 1922"}\n```'
         self.assertEqual(parse_llm_response(fenced)["answer"], "3 Juli 1922")
-        for invalid in ("bukan json sama sekali", "{}", '{"found": true}', '{"found": "ya", "answer": "x", "passage_id": "p", "evidence": "e"}'):
+        for invalid in (
+            "bukan json sama sekali",
+            "{}",
+            '{"found": true}',
+            '{"found": "ya", "answer": "x", "passage_id": "p", "evidence": "e"}',
+            '{"found": true, "answer": null, "passage_id": "DOC001_P04", "evidence": "Pada 3 Juli 1922"}',
+            '{"found": true, "answer": "   ", "passage_id": "DOC001_P04", "evidence": "Pada 3 Juli 1922"}',
+        ):
             with self.subTest(invalid=invalid), self.assertRaises(UnavailableError):
                 parse_llm_response(invalid)
 
@@ -217,8 +224,13 @@ class RagAnswerTests(unittest.TestCase):
 
         with self.assertRaises(UnavailableError):
             rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=broken_llm)
-        with self.assertRaises(UnavailableError):
-            rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=lambda _p: "{}")
+        for bad_json in (
+            "{}",
+            json.dumps({"found": True, "answer": None, "passage_id": "DOC001_P04", "evidence": PASSAGES[0]["text"]}),
+            json.dumps({"found": True, "answer": "", "passage_id": "DOC001_P04", "evidence": PASSAGES[0]["text"]}),
+        ):
+            with self.subTest(bad_json=bad_json), self.assertRaises(UnavailableError):
+                rag_answer("Kapan?", PASSAGES, Q_DATE, llm_caller=lambda _p, b=bad_json: b)
 
     def test_tanggal_atau_angka_beda_dengan_bukti_jadi_needs_review(self):
         # Kasus uji dari review tim: jawaban "3 Juli 2001" vs bukti "3 Juli 1922"
@@ -259,6 +271,123 @@ class RagAnswerTests(unittest.TestCase):
         result_num = rag_answer("Sampai usia berapa?", [num_passage], num_info, llm_caller=lambda _p: wrong_num_payload)
         self.assertEqual(result_num["status"], "needs_review")
         self.assertIn("Angka atau tanggal", result_num["note"] or "")
+
+        mixed_unit_passage: RetrievedPassage = {
+            "passage_id": "DOC002_P02",
+            "text": (
+                "Kartini adalah anak ke-5 dari 11 bersaudara kandung dan tiri. "
+                "Sampai usia 12 tahun, Kartini diperbolehkan bersekolah di Europeesche Lagere School (ELS)."
+            ),
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/R.A._Kartini",
+        }
+        mixed_unit_payload = json.dumps({
+            "found": True,
+            "answer": "5 tahun",
+            "passage_id": "DOC002_P02",
+            "evidence": mixed_unit_passage["text"],
+        })
+        result_mixed_unit = rag_answer(
+            "Sampai usia berapa?", [mixed_unit_passage], num_info, llm_caller=lambda _p: mixed_unit_payload
+        )
+        self.assertEqual(result_mixed_unit["status"], "needs_review")
+        self.assertIn("Angka atau tanggal", result_mixed_unit["note"] or "")
+
+        valid_unit_payload = json.dumps({
+            "found": True,
+            "answer": "12 tahun",
+            "passage_id": "DOC002_P02",
+            "evidence": mixed_unit_passage["text"],
+        })
+        result_valid_unit = rag_answer(
+            "Sampai usia berapa?", [mixed_unit_passage], num_info, llm_caller=lambda _p: valid_unit_payload
+        )
+        self.assertEqual(result_valid_unit["status"], "answered")
+
+        # Kasus simulasi DEV013: bukti "8 Juni 1783 – 16 Desember 1817", jawaban "8 Desember 1783"
+        pattimura_passage: RetrievedPassage = {
+            "passage_id": "DOC008_P01",
+            "text": "Thomas Matulessy (8 Juni 1783 – 16 Desember 1817), yang bergelar Kapitan Pattimura.",
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/Pattimura",
+        }
+        mixed_date_payload = json.dumps({
+            "found": True,
+            "answer": "8 Desember 1783",
+            "passage_id": "DOC008_P01",
+            "evidence": "8 Juni 1783 – 16 Desember 1817",
+        })
+        result_mixed = rag_answer("Kapan?", [pattimura_passage], Q_DATE, llm_caller=lambda _p: mixed_date_payload)
+        self.assertEqual(result_mixed["status"], "needs_review")
+        self.assertIn("Angka atau tanggal", result_mixed["note"] or "")
+
+        valid_date_payload = json.dumps({
+            "found": True,
+            "answer": "8 Juni 1783",
+            "passage_id": "DOC008_P01",
+            "evidence": "8 Juni 1783 – 16 Desember 1817",
+        })
+        result_valid = rag_answer("Kapan?", [pattimura_passage], Q_DATE, llm_caller=lambda _p: valid_date_payload)
+        self.assertEqual(result_valid["status"], "answered")
+
+    def test_jawaban_tidak_didukung_kutipan_terpilih_jadi_needs_review(self):
+        # Kasus simulasi DEV012: passage memuat Gua Selarong, tetapi kutipan yang dipilih hanya bahas dukungan rakyat
+        loc_info: QuestionInfo = {"answer_type": "LOCATION", "keywords": ["markas"], "relation_cues": []}
+        diponegoro_passage: RetrievedPassage = {
+            "passage_id": "DOC006_P05",
+            "text": (
+                "Keputusan dan sikap Pangeran Diponegoro yang menentang Hindia Belanda secara terbuka "
+                "kemudian mendapat dukungan dan simpati dari rakyat. Atas saran dari sang paman, yakni "
+                "GPH Mangkubumi, Pangeran Diponegoro menyingkir dari Tegalrejo dan membuat markas di Gua Selarong."
+            ),
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/Pangeran_Diponegoro",
+        }
+        weak_quote_payload = json.dumps({
+            "found": True,
+            "answer": "Gua Selarong",
+            "passage_id": "DOC006_P05",
+            "evidence": (
+                "Keputusan dan sikap Pangeran Diponegoro yang menentang Hindia Belanda secara terbuka "
+                "kemudian mendapat dukungan dan simpati dari rakyat."
+            ),
+        })
+        result = rag_answer(
+            "Di mana Pangeran Diponegoro membuat markas?",
+            [diponegoro_passage],
+            loc_info,
+            llm_caller=lambda _p: weak_quote_payload,
+        )
+        self.assertEqual(result["status"], "needs_review")
+        self.assertIn("kutipan bukti", result["note"] or "")
+        _attach_passage("Di mana Pangeran Diponegoro membuat markas?", result, [diponegoro_passage])
+
+        # Kasus umum tipe lain (PERSON): mencampur dua entitas di kutipan yang sama
+        person_info: QuestionInfo = {"answer_type": "PERSON", "keywords": ["ibu"], "relation_cues": ["ibu"]}
+        person_passage: RetrievedPassage = {
+            "passage_id": "DOC005_P04",
+            "text": "Ia adalah anak dari Raden Soekemi Sosrodihardjo dan Ida Ayu Nyoman Rai.",
+            "score": 0.9,
+            "source": "https://id.wikipedia.org/wiki/Soekarno",
+        }
+        mixed_person_payload = json.dumps({
+            "found": True,
+            "answer": "Raden Nyoman Rai",
+            "passage_id": "DOC005_P04",
+            "evidence": person_passage["text"],
+        })
+        result_person_mix = rag_answer("Siapa ibu Soekarno?", [person_passage], person_info, llm_caller=lambda _p: mixed_person_payload)
+        self.assertEqual(result_person_mix["status"], "needs_review")
+        self.assertIn("kutipan bukti", result_person_mix["note"] or "")
+
+        valid_person_payload = json.dumps({
+            "found": True,
+            "answer": "Ida Ayu Nyoman Rai",
+            "passage_id": "DOC005_P04",
+            "evidence": person_passage["text"],
+        })
+        result_person_ok = rag_answer("Siapa ibu Soekarno?", [person_passage], person_info, llm_caller=lambda _p: valid_person_payload)
+        self.assertEqual(result_person_ok["status"], "answered")
 
     def test_integrasi_end_to_end_run_rag(self):
         payload = json.dumps({
