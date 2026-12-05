@@ -345,7 +345,7 @@ def _print_retrieval_detail(name: str, results: list[dict], sentence_of=None, on
 
 
 def _print_retrieval(results_by_name: dict[str, list[dict]]) -> None:
-    """Satu baris per soal berisi peringkat bukti di tiap retriever ('-' = tidak masuk top-3)."""
+    """Tampilkan peringkat bukti per soal dan metrik Hit@1, Hit@3, serta MRR@3."""
     names = list(results_by_name)
     ids = [r["question_id"] for r in results_by_name[names[0]]]
     print("soal      " + "  ".join(f"{name:>6}" for name in names) + "   passage bukti")
@@ -353,10 +353,23 @@ def _print_retrieval(results_by_name: dict[str, list[dict]]) -> None:
         ranks = [results_by_name[name][index]["rank"] for name in names]
         evidence = results_by_name[names[0]][index]["evidence_passage_id"]
         print(f"{question_id:<9} " + "  ".join(f"{(r if r else '-'):>6}" for r in ranks) + f"   {evidence}")
+
     for name in names:
         results = results_by_name[name]
-        hits = sum(r["hit"] for r in results)
-        print(f"Hit@3 {name}: {hits}/{len(results)} = {hits / len(results) * 100:.1f}%")
+        total = len(results)
+        if total == 0:
+            print(f"{name}: tidak ada soal untuk dievaluasi.")
+            continue
+
+        ranks = [r["rank"] for r in results]
+        hit1 = sum(rank == 1 for rank in ranks)
+        hit3 = sum(rank is not None and rank <= 3 for rank in ranks)
+        reciprocal_rank_sum = sum(1 / rank for rank in ranks if rank is not None)
+        mrr_at_3 = reciprocal_rank_sum / total
+
+        print(f"Hit@1 {name}: {hit1}/{total} = {hit1 / total * 100:.1f}%")
+        print(f"Hit@3 {name}: {hit3}/{total} = {hit3 / total * 100:.1f}%")
+        print(f"MRR@3  {name}: {mrr_at_3:.4f}")
 
 
 def _print_summary(summary: dict) -> None:
@@ -387,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Berapa kali mengulang bila layanan LLM membalas HTTP 429 (menunggu 30 detik tiap ulangan).")
     parser.add_argument("--summarize", type=Path, help="Hitung akurasi dari CSV hasil yang sudah diperiksa.")
     parser.add_argument("--retrieval", type=Path, nargs="+",
-                        help="Hitung Hit@3 dari satu atau beberapa CSV soal (qa_dev.csv, qa_dev_tambahan.csv, qa_test.csv).")
+                        help="Hitung Hit@1, Hit@3, dan MRR@3 dari satu atau beberapa CSV soal.")
     parser.add_argument("--retriever", choices=("dense", "tfidf", "both"), default="dense")
     parser.add_argument("--detail", action="store_true", help="Dengan --retrieval: tampilkan hasil per soal beserta penanda BENAR.")
     parser.add_argument("--hanya-gagal", action="store_true", help="Dengan --retrieval: tampilkan rinci hanya soal yang buktinya tidak masuk top-3.")
