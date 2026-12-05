@@ -364,7 +364,10 @@ def _print_retrieval(results_by_name: dict[str, list[dict]]) -> None:
         ranks = [r["rank"] for r in results]
         hit1 = sum(rank == 1 for rank in ranks)
         hit3 = sum(rank is not None and rank <= 3 for rank in ranks)
-        reciprocal_rank_sum = sum(1 / rank for rank in ranks if rank is not None)
+        reciprocal_rank_sum = sum(
+            1 / rank for rank in ranks
+            if rank is not None and rank <= 3
+        )
         mrr_at_3 = reciprocal_rank_sum / total
 
         print(f"Hit@1 {name}: {hit1}/{total} = {hit1 / total * 100:.1f}%")
