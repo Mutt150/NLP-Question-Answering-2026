@@ -1,0 +1,21 @@
+﻿question_id,question,ground_truth,classic_answer,classic_passage_id,classic_correct,rag_answer,rag_passage_id,rag_correct,error_reason
+TEST001,Pada tahun berapa sekolah yang didirikan Dewi Sartika berganti nama menjadi Sakola Kaoetamaan Istri?,1910,16 Januari 1904,DOC009_P03,False,1910,DOC009_P03,True,
+TEST002,Siapa anak Tuanku Imam Bonjol yang ikut diasingkan ke Manado bersama ayahnya?,Sutan Saidi,Sutan Saidi,DOC013_P06,True,Sutan Saidi,DOC013_P06,True,
+TEST003,Berapa jumlah anak Agus Salim yang tidak meninggal sewaktu kecil?,8 orang,empat orang,DOC010_P04,False,8,DOC010_P04,True,rag: needs_review
+TEST004,Di tempat apa jenazah Ki Hadjar Dewantara disemayamkan sementara sebelum dimakamkan?,Pendapa Agung Taman Siswa,Taman Wijaya Brata,DOC001_P05,False,Pendapa Agung Taman Siswa,DOC001_P05,True,rag: needs_review
+TEST005,Siapa kakek Dewi Sartika yang menjabat sebagai Bupati Bandung?,Raden Adipati Aria Martanagara,Raden Adipati Aria Martanagara,DOC009_P03,True,Raden Adipati Aria Martanagara,DOC009_P03,True,
+TEST006,Apa judul buku karya Dewi Sartika yang terbit di Bandung pada tahun 1912?,Kautamaan Istri,Dewi Sartika juga menuangkan gagasannya mengenai pendidikan bagi perempuan dalam buku Kautamaan Istri yang diterbitkan oleh A.C. Nix & Co.,DOC009_P03,True,Kautamaan Istri,DOC009_P03,True,classic: needs_review; rag: needs_review
+TEST007,Perguruan apa yang dibina saudara Soewardi di Yogyakarta pada 1921?,Perguruan Adhidarma Yogyakarta,Perguruan Adhidarma Yogyakarta,DOC001_P04,True,Perguruan Adhidarma Yogyakarta,DOC001_P04,True,
+TEST008,Kapan Bung Tomo wafat?,7 Oktober 1981,7 Oktober 1981,DOC007_P01,True,7 Oktober 1981,DOC007_P01,True,
+TEST009,Siapa teman korespondensi Kartini yang banyak mendukungnya?,Rosa Abendanon,Rosa Abendanon,DOC002_P03,True,Rosa Abendanon,DOC002_P03,True,
+TEST010,Partai apa yang didirikan Tan Malaka?,Partai Murba,Persatuan Perjuangan dan Partai Murba,DOC012_P01,True,Partai Murba,DOC012_P01,True,
+TEST011,Pada usia berapa Pangeran Diponegoro meninggal?,69 tahun,,,False,69 tahun,DOC006_P01,True,classic: not_found
+TEST012,Apa nama majalah yang diasuh Hatta sebelum berganti nama menjadi Indonesia Merdeka?,Hindia Putera,"Pada tahun 1923, Hatta menjadi bendahara dan mengasuh majalah Hindia Putera yang berganti nama menjadi Indonesia Merdeka.",DOC004_P03,True,Hindia Putera,DOC004_P03,True,classic: needs_review; rag: needs_review
+TEST013,Siapa murid Sultan Hasanuddin yang di kemudian hari bersekutu dengan VOC untuk menumbangkan Gowa?,Arung Palakka,Arung Palakka,DOC014_P04,True,Arung Palakka,DOC014_P04,True,
+TEST014,"Lembaga pers apa yang dibentuk Ki Hadjar Dewantara di Belanda pada 1913 dan menjadi pemakaian resmi pertama kata ""Indonesia""?",Indonesisch Pers-bureau,"Raden Mas Soewardi Soerjaningrat (EYD: Suwardi Suryaningrat; 2 Mei 1889 – 26 April 1959), atau lebih dikenal sebagai Ki Hadjar Dewantara adalah aktivis Revolusi Nasional Indonesia, guru, kolumnis, dan politisi, yang diakui sebagai pelopor pendidikan di Indonesia selama pendudukan Belanda di Indonesia.",DOC001_P01,False,Indonesisch Pers-bureau,DOC001_P03,True,classic: needs_review; rag: needs_review
+TEST015,Siapa kerabat Agus Salim yang menjadi gurunya ketika ia bekerja di Arab Saudi?,Syaikh Ahmad Khatib,Syaikh Ahmad Khatib,DOC010_P03,True,Syaikh Ahmad Khatib,DOC010_P03,True,
+TEST016,Berapa orang Indonesia yang pernah mencapai peringkat Pramuka Garuda sebelum Jepang menduduki Indonesia pada 1942?,3 orang,tiga orang,DOC007_P03,True,3,DOC007_P03,True,rag: needs_review
+TEST017,Siapa ibu Soekarno?,Ida Ayu Nyoman Rai,Ida Ayu Nyoman Rai,DOC005_P04,True,Ida Ayu Nyoman Rai,DOC005_P04,True,
+TEST018,Kapan Kompeni berhasil menguasai Benteng Sombaopu?,24 Juni 1669,24 Juni 1669,DOC014_P06,True,24 Juni 1669,DOC014_P06,True,
+TEST019,Di mana Martha Christina Tiahahu sempat ditahan sebelum dibebaskan pada akhir tahun 1817?,Benteng Beverwijk,Benteng Beverwijk,DOC015_P04,True,Benteng Beverwijk,DOC015_P04,True,
+TEST020,Organisasi apa yang diketuai Sutan Sjahrir pada Juni 1932?,Partai Nasional Indonesia (PNI Baru),Partai Nasional Indonesia,DOC011_P06,False,Partai Nasional Indonesia (PNI Baru),DOC011_P06,True,
